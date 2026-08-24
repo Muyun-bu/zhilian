@@ -129,11 +129,10 @@ final class AppModel: ObservableObject {
             setSystemProxy(false)
         }
         if config.mode != .direct, !config.subscriptions.isEmpty {
-            // Start from the saved provider first.  Waiting for an online refresh
+            // Start from all saved providers first. Waiting for an online refresh
             // here can deadlock startup when macOS still points at a former local
             // proxy port; start() immediately rebinds system proxy to this core.
-            if shouldAutoConnect, let subscription = config.subscriptions.first,
-               FileManager.default.fileExists(atPath: providerCacheURL(subscription.id).path) { start() }
+            if shouldAutoConnect, !activeProviderFiles().isEmpty { start() }
             Task { [weak self] in
                 guard let self else { return }
                 for subscription in self.config.subscriptions { await self.refreshSubscription(subscription.id) }
@@ -152,21 +151,21 @@ final class AppModel: ObservableObject {
         if connectionTransition == nil, config.systemProxyEnabled {
             connectionTransition = .connecting
         }
-        if config.mode != .direct, let subscription = config.subscriptions.first {
-            let cache = providerCacheURL(subscription.id)
-            guard FileManager.default.fileExists(atPath: cache.path) else {
-                notice = "正在更新订阅，完成后自动启动代理"
+        if config.mode != .direct, !config.subscriptions.isEmpty {
+            guard !activeProviderFiles().isEmpty else {
+                notice = "正在更新订阅，获得可用节点后自动启动代理"
                 config.proxyEnabled = true
                 save()
                 if !busy {
                     Task { [weak self] in
                         guard let self else { return }
-                        await self.refreshSubscription(subscription.id)
-                        if FileManager.default.fileExists(atPath: cache.path),
-                           self.config.proxyEnabled, !self.running,
-                           self.config.subscriptions.first?.lastError == nil {
+                        for subscription in self.config.subscriptions {
+                            await self.refreshSubscription(subscription.id)
+                        }
+                        if !self.activeProviderFiles().isEmpty,
+                           self.config.proxyEnabled, !self.running {
                             self.start()
-                        } else if !FileManager.default.fileExists(atPath: cache.path) {
+                        } else if self.activeProviderFiles().isEmpty {
                             self.config.proxyEnabled = false
                             self.config.systemProxyEnabled = false
                             self.connectionTransition = nil
@@ -176,7 +175,7 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
-            do { try core.start(providerFile: cache, selectedNode: selectedNode?.name, mode: config.mode) }
+            do { try startConfiguredCore(mode: config.mode, selectedNode: selectedNode, forceReload: false) }
             catch { failSafeAfterCoreFailure("代理核心启动失败：\(error.localizedDescription)"); return }
         } else if config.mode != .direct {
             config.proxyEnabled = false
@@ -341,13 +340,12 @@ final class AppModel: ObservableObject {
     func save() { store.save(config) }
 
     func addSubscription(name: String, url: String) async {
-        guard config.subscriptions.isEmpty else {
-            notice = "当前版本仅支持一个活动订阅，请先删除现有订阅"
-            return
-        }
-        let profile = SubscriptionProfile(id: UUID().uuidString, name: name.isEmpty ? "我的订阅" : name, url: url, updatedAt: nil, nodeIDs: [], lastError: nil)
+        let fallbackName = "订阅 \(config.subscriptions.count + 1)"
+        let profile = SubscriptionProfile(id: UUID().uuidString, name: name.isEmpty ? fallbackName : name,
+                                          url: url, updatedAt: nil, nodeIDs: [], lastError: nil)
         config.subscriptions.append(profile); save(); await refreshSubscription(profile.id)
     }
+
     func refreshSubscription(_ id: String) async {
         guard !busy else { return }
         guard !testingAll, testingNodeIDs.isEmpty, selectingNodeID == nil else { notice = "请等待节点操作完成后再更新订阅"; return }
@@ -359,6 +357,7 @@ final class AppModel: ObservableObject {
         busy = true
         defer { busy = false }
         var changed = false
+        var refreshSucceeded = false
         do {
             let result = try await subscriptionService.fetchResult(url: profile.url, sourceID: id)
             var nodes = result.nodes
@@ -376,18 +375,19 @@ final class AppModel: ObservableObject {
             guard let index = config.subscriptions.firstIndex(where: { $0.id == id }) else { return }
             config.nodes.removeAll { $0.sourceID == id }; config.nodes.append(contentsOf: nodes)
             config.subscriptions[index].nodeIDs = nodes.map(\.id); config.subscriptions[index].updatedAt = Date(); config.subscriptions[index].lastError = nil
-            if !nodes.contains(where: { $0.id == config.selectedNodeID && $0.isSelectableProxy }) {
-                config.selectedNodeID = nodes.first(where: \.isSelectableProxy)?.id
+            if !config.nodes.contains(where: { $0.id == config.selectedNodeID && $0.isSelectableProxy }) {
+                config.selectedNodeID = config.nodes.first(where: \.isSelectableProxy)?.id
             }
-            notice = "已更新 \(nodes.count) 个节点"
+            refreshSucceeded = true
+            notice = "\(profile.name) 已更新 \(nodes.count) 个节点"
         } catch {
             if let index = config.subscriptions.firstIndex(where: { $0.id == id }) { config.subscriptions[index].lastError = error.localizedDescription }
             notice = error.localizedDescription
         }
         save()
-        if changed, running, config.mode != .direct, config.subscriptions.first?.id == id, let subscription = config.subscriptions.first {
+        if refreshSucceeded, changed, running, config.mode != .direct {
             do {
-                try core.start(providerFile: providerCacheURL(subscription.id), selectedNode: selectedNode?.name, mode: config.mode, forceReload: true)
+                try startConfiguredCore(mode: config.mode, selectedNode: selectedNode, forceReload: true)
                 resetNetworkPanel()
                 if systemProxy, !refreshSystemProxyEndpoint() {
                     failSafeAfterCoreFailure("订阅已更新，但系统代理端口更新失败")
@@ -395,43 +395,63 @@ final class AppModel: ObservableObject {
             }
             catch {
                 let rejectedReason = error.localizedDescription
-                guard let oldDocument else {
-                    failSafeAfterCoreFailure("核心重载失败：\(rejectedReason)")
-                    return
-                }
                 do {
-                    try oldDocument.write(to: cache, options: .atomic)
+                    if let oldDocument {
+                        try oldDocument.write(to: cache, options: .atomic)
+                    } else {
+                        try? FileManager.default.removeItem(at: cache)
+                    }
                     config.nodes.removeAll { $0.sourceID == id }
                     config.nodes.append(contentsOf: oldNodes)
                     if let index = config.subscriptions.firstIndex(where: { $0.id == id }) {
                         config.subscriptions[index] = profile
                         config.subscriptions[index].lastError = "新订阅无法加载：\(rejectedReason)"
                     }
-                    config.selectedNodeID = oldSelectedNodeID
-                    let oldSelectedName = oldNodes.first { $0.id == oldSelectedNodeID }?.name
-                    try core.start(providerFile: cache, selectedNode: oldSelectedName, mode: config.mode, forceReload: true)
+                    config.selectedNodeID = config.nodes.contains(where: { $0.id == oldSelectedNodeID && $0.isSelectableProxy })
+                        ? oldSelectedNodeID : config.nodes.first(where: \.isSelectableProxy)?.id
+                    guard !activeProviderFiles().isEmpty else {
+                        throw TunnelError.connect("没有可恢复的订阅")
+                    }
+                    try startConfiguredCore(mode: config.mode, selectedNode: selectedNode, forceReload: true)
                     running = true
                     resetNetworkPanel()
                     if systemProxy, !refreshSystemProxyEndpoint() {
                         throw TunnelError.connect("恢复旧订阅后，系统代理端口更新失败")
                     }
                     save()
-                    notice = "新订阅无法加载，已恢复上一次可用配置：\(rejectedReason)"
+                    notice = "\(profile.name) 无法加载，其他订阅已恢复：\(rejectedReason)"
                 } catch {
                     failSafeAfterCoreFailure("新订阅与旧配置均无法启动：\(error.localizedDescription)")
                 }
             }
         }
     }
+
     func removeSubscription(_ id: String) {
         guard !busy, !testingAll, testingNodeIDs.isEmpty, selectingNodeID == nil else { notice = "请等待当前操作完成后再删除订阅"; return }
-        let removingActive = config.subscriptions.first?.id == id && running && config.mode != .direct
-        if removingActive { stop() }
+        guard let removing = config.subscriptions.first(where: { $0.id == id }) else { return }
+        let wasRunning = running && config.mode != .direct
+        let removingLastProvider = config.subscriptions.count == 1
+        if wasRunning, removingLastProvider, !stop() { return }
         config.nodes.removeAll { $0.sourceID == id }
         config.subscriptions.removeAll { $0.id == id }
         try? FileManager.default.removeItem(at: providerCacheURL(id))
         if !config.nodes.contains(where: { $0.id == config.selectedNodeID && $0.isSelectableProxy }) { config.selectedNodeID = config.nodes.first(where: \.isSelectableProxy)?.id }
         save()
+        if wasRunning, !removingLastProvider {
+            do {
+                try startConfiguredCore(mode: config.mode, selectedNode: selectedNode, forceReload: true)
+                running = true
+                resetNetworkPanel()
+                if systemProxy, !refreshSystemProxyEndpoint() {
+                    throw TunnelError.connect("删除订阅后系统代理端口更新失败")
+                }
+            } catch {
+                failSafeAfterCoreFailure("订阅已删除，但核心重载失败：\(error.localizedDescription)")
+                return
+            }
+        }
+        notice = "已删除订阅：\(removing.name)"
     }
 
     func testNode(_ id: String) async {
@@ -455,13 +475,13 @@ final class AppModel: ObservableObject {
     func selectNode(_ id: String) async {
         guard !busy, !testingAll, testingNodeIDs.isEmpty, selectingNodeID == nil else { notice = "请等待当前操作完成后再切换节点"; return }
         guard let node = config.nodes.first(where: { $0.id == id }), node.isSelectableProxy else { return }
-        guard config.subscriptions.first?.id == node.sourceID else { notice = "该节点不属于当前活动订阅"; return }
+        guard config.subscriptions.contains(where: { $0.id == node.sourceID }) else { notice = "该节点所属订阅已不存在"; return }
         guard config.selectedNodeID != id else { return }
         selectingNodeID = id
         defer { selectingNodeID = nil }
         if core.isRunning {
             do {
-                try await core.select(node: node.name)
+                try await core.select(node: coreNodeName(for: node))
             } catch {
                 notice = "节点切换失败：\(error.localizedDescription)"
                 return
@@ -473,21 +493,24 @@ final class AppModel: ObservableObject {
     func testAllNodes(ids: [String]? = nil) async {
         guard !testingAll else { return }
         guard !busy, testingNodeIDs.isEmpty, selectingNodeID == nil else { notice = "请等待当前操作完成"; return }
-        guard let subscription = config.subscriptions.first else { notice = "请先添加并更新订阅"; return }
+        guard !config.subscriptions.isEmpty else { notice = "请先添加并更新订阅"; return }
         testingAll = true
         defer { testingAll = false }
         let requestedIDs = ids.map(Set.init)
-        let targets = config.nodes.filter { $0.sourceID == subscription.id && $0.isSelectableProxy && (requestedIDs?.contains($0.id) ?? true) }
+        let subscriptionIDs = Set(config.subscriptions.map(\.id))
+        let targets = config.nodes.filter {
+            subscriptionIDs.contains($0.sourceID) && $0.isSelectableProxy && (requestedIDs?.contains($0.id) ?? true)
+        }
         guard !targets.isEmpty else { notice = "没有可测速的节点"; return }
         let timeout = max(1, config.latencyTimeoutMilliseconds / 1_000)
         let probeTargets = targets.map { (id: $0.id, host: $0.host, port: $0.port) }
-        for batchStart in stride(from: 0, to: probeTargets.count, by: 4) {
-            let batchEnd = min(batchStart + 4, probeTargets.count)
+        for batchStart in stride(from: 0, to: probeTargets.count, by: 8) {
+            let batchEnd = min(batchStart + 8, probeTargets.count)
             let batch = Array(probeTargets[batchStart..<batchEnd])
             let results = await withTaskGroup(of: NodeProbeResult.self, returning: [NodeProbeResult].self) { group in
                 for target in batch {
                     group.addTask {
-                        let measurement = NodeLatencyProbe.measure(host: target.host, port: target.port, attempts: 3, timeoutSeconds: timeout)
+                        let measurement = NodeLatencyProbe.measure(host: target.host, port: target.port, attempts: 1, timeoutSeconds: timeout)
                         return .init(id: target.id, latency: measurement.milliseconds, error: measurement.error)
                     }
                 }
@@ -508,9 +531,7 @@ final class AppModel: ObservableObject {
 
     func setSystemProxy(_ enabled: Bool) {
         if enabled && !running {
-            let subscriptionCacheMissing = config.mode != .direct && config.subscriptions.first.map {
-                !FileManager.default.fileExists(atPath: providerCacheURL($0.id).path)
-            } == true
+            let subscriptionCacheMissing = config.mode != .direct && activeProviderFiles().isEmpty
             config.systemProxyEnabled = true
             config.proxyEnabled = true
             save()
@@ -657,12 +678,12 @@ final class AppModel: ObservableObject {
             start()
         } else {
             server.stop()
-            guard let subscription = config.subscriptions.first else {
+            guard !activeProviderFiles().isEmpty else {
                 stop()
                 notice = "请先添加并更新订阅，再切换代理模式"
                 return
             }
-            do { try core.start(providerFile: providerCacheURL(subscription.id), selectedNode: selectedNode?.name, mode: mode, forceReload: true) }
+            do { try startConfiguredCore(mode: mode, selectedNode: selectedNode, forceReload: true) }
             catch {
                 let switchError = error.localizedDescription
                 config.mode = previousMode
@@ -672,7 +693,7 @@ final class AppModel: ObservableObject {
                     notice = running ? "模式切换失败，已恢复直连模式：\(switchError)" : "模式切换失败且直连模式未能恢复：\(switchError)"
                 } else {
                     do {
-                        try core.start(providerFile: providerCacheURL(subscription.id), selectedNode: selectedNode?.name, mode: previousMode, forceReload: true)
+                        try startConfiguredCore(mode: previousMode, selectedNode: selectedNode, forceReload: true)
                         running = true
                         if systemProxy, !refreshSystemProxyEndpoint() {
                             throw TunnelError.connect("恢复原模式后，系统代理端口更新失败")
@@ -931,12 +952,9 @@ final class AppModel: ObservableObject {
     }
 
     private func recoverCore() -> Bool {
-        guard config.mode != .direct,
-              let subscription = config.subscriptions.first,
-              FileManager.default.fileExists(atPath: providerCacheURL(subscription.id).path) else { return false }
+        guard config.mode != .direct, !activeProviderFiles().isEmpty else { return false }
         do {
-            try core.start(providerFile: providerCacheURL(subscription.id), selectedNode: selectedNode?.name,
-                           mode: config.mode, forceReload: true)
+            try startConfiguredCore(mode: config.mode, selectedNode: selectedNode, forceReload: true)
             resetNetworkPanel()
             coreRecoveryAttempted = true
             if systemProxy {
@@ -992,6 +1010,41 @@ final class AppModel: ObservableObject {
         connectionTransition = nil
         save()
     }
+
+    private func activeProviderFiles() -> [MihomoProviderFile] {
+        let available: [(subscription: SubscriptionProfile, cache: URL)] = config.subscriptions.compactMap { subscription in
+            let cache = providerCacheURL(subscription.id)
+            guard FileManager.default.fileExists(atPath: cache.path) else { return nil }
+            return (subscription, cache)
+        }
+        let multipleProviders = available.count > 1
+        return available.enumerated().map { index, item in
+            let prefix: String
+            if multipleProviders {
+                let trimmed = item.subscription.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = trimmed.isEmpty ? "订阅 \(index + 1)" : String(trimmed.prefix(24))
+                prefix = "[\(index + 1)·\(label)] "
+            } else {
+                prefix = ""
+            }
+            return .init(id: item.subscription.id, fileURL: item.cache, nodePrefix: prefix)
+        }
+    }
+
+    private func coreNodeName(for node: ProxyNode) -> String {
+        let prefix = activeProviderFiles().first(where: { $0.id == node.sourceID })?.nodePrefix ?? ""
+        return prefix + node.name
+    }
+
+    private func startConfiguredCore(mode: ProxyMode, selectedNode: ProxyNode?, forceReload: Bool) throws {
+        let providers = activeProviderFiles()
+        guard !providers.isEmpty else { throw TunnelError.connect("没有可加载的订阅") }
+        let selectedName = selectedNode.flatMap { node in
+            providers.first(where: { $0.id == node.sourceID }).map { $0.nodePrefix + node.name }
+        }
+        try core.start(providers: providers, selectedNode: selectedName, mode: mode, forceReload: forceReload)
+    }
+
     private func providerCacheURL(_ subscriptionID: String) -> URL {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("ZhilianNative/Providers", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

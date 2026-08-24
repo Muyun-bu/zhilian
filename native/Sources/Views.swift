@@ -297,7 +297,7 @@ struct NodesView: View {
             HStack(spacing: 18) {
                 Header(
                     title: "代理节点",
-                    subtitle: "节点 TCP 延迟 · 3 次取中位数 · \(model.config.latencyTimeoutMilliseconds / 1_000) 秒超时"
+                    subtitle: "一键单次快速测速 · 单节点 3 次取中位数 · \(model.config.latencyTimeoutMilliseconds / 1_000) 秒超时"
                 )
                 Button {
                     let ids = availableNodes.map(\.id)
@@ -421,6 +421,11 @@ private struct NodeCard: View {
         return "未测速"
     }
 
+    private var subscriptionName: String? {
+        guard model.config.subscriptions.count > 1 else { return nil }
+        return model.config.subscriptions.first(where: { $0.id == node.sourceID })?.name
+    }
+
     var body: some View {
         Button {
             Task { await model.selectNode(node.id) }
@@ -447,6 +452,11 @@ private struct NodeCard: View {
                     Text(node.regionLabel)
                     Text("·")
                     Text(node.type.uppercased())
+                    if let subscriptionName {
+                        Text("·")
+                        Text(subscriptionName)
+                            .lineLimit(1)
+                    }
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
@@ -491,10 +501,10 @@ struct SubscriptionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack {
-                Header(title: "订阅管理", subtitle: "订阅地址只保存在本机，不会上传")
+                Header(title: "订阅管理", subtitle: "可添加多个订阅，订阅地址只保存在本机")
                 Button("添加订阅", systemImage: "plus") { showingAdd = true }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!model.config.subscriptions.isEmpty)
+                    .disabled(model.busy || model.testingAll || !model.testingNodeIDs.isEmpty || model.selectingNodeID != nil)
             }
             List {
                 ForEach(model.config.subscriptions) { item in
@@ -538,7 +548,7 @@ struct SubscriptionsView: View {
 struct AddSubscriptionSheet: View {
     @EnvironmentObject private var model: AppModel
     @Binding var isPresented: Bool
-    @State private var name = "我的订阅"
+    @State private var name = ""
     @State private var url = ""
 
     var body: some View {
@@ -675,7 +685,7 @@ struct SettingsView: View {
                     Text("5 秒").tag(5_000)
                 }
                 .onChange(of: model.config.latencyTimeoutMilliseconds) { _ in model.save() }
-                Text("测速仅计算本机连接到节点服务器地址和端口的 TCP 延迟，每个节点测试 3 次并取中位数，不会访问第三方测试网站。")
+                Text("一键测速对每个节点连接 1 次，并同时测试最多 8 个节点；单独测速会连接 3 次取中位数。测速只连接节点服务器地址和端口，不访问第三方测试网站。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -695,7 +705,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section {
-                Text("智连 0.6.3 · 原生 macOS 应用")
+                Text("智连 0.6.4 · 原生 macOS 应用")
                     .foregroundStyle(.secondary)
             }
         }

@@ -16,9 +16,20 @@ private final class CoreDateParser: @unchecked Sendable {
     }
 }
 
+struct MihomoProviderFile: Hashable, Sendable {
+    var id: String
+    var fileURL: URL
+    var nodePrefix: String
+}
+
 final class MihomoCore: @unchecked Sendable {
     private static let providerName = "zhilian-subscription"
     private static let groupName = "智连节点"
+    private struct StagedProvider {
+        var name: String
+        var relativePath: String
+        var nodePrefix: String
+    }
     let socksPort: Int
     let controllerPort: Int
     /// HTTP and SOCKS listener owned directly by mihomo. System proxy traffic
@@ -26,7 +37,7 @@ final class MihomoCore: @unchecked Sendable {
     let mixedPort: Int
     private let secret = UUID().uuidString
     private var process: Process?
-    private var currentProviderPath: String?
+    private var currentProviderIdentity: [String] = []
     private var currentMode: ProxyMode?
     private var logHandle: FileHandle?
     private var logURL: URL?
@@ -68,8 +79,19 @@ final class MihomoCore: @unchecked Sendable {
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return process?.isRunning == true }
 
     func start(providerFile: URL, selectedNode: String?, mode: ProxyMode = .rule, forceReload: Bool = false) throws {
+        try start(providers: [.init(id: Self.providerName, fileURL: providerFile, nodePrefix: "")],
+                  selectedNode: selectedNode, mode: mode, forceReload: forceReload)
+    }
+
+    func start(providers sourceProviders: [MihomoProviderFile], selectedNode: String?,
+               mode: ProxyMode = .rule, forceReload: Bool = false) throws {
+        guard !sourceProviders.isEmpty else { throw TunnelError.connect("没有可加载的订阅") }
+        let providerIdentity = sourceProviders.map {
+            "\($0.id)|\($0.fileURL.standardizedFileURL.path)|\($0.nodePrefix)"
+        }
         lock.lock()
-        let alreadyRunning = !forceReload && process?.isRunning == true && currentProviderPath == providerFile.path && currentMode == mode
+        let alreadyRunning = !forceReload && process?.isRunning == true
+            && currentProviderIdentity == providerIdentity && currentMode == mode
         lock.unlock()
         if alreadyRunning {
             if let selectedNode { Task { try? await self.select(node: selectedNode) } }
@@ -83,10 +105,15 @@ final class MihomoCore: @unchecked Sendable {
         try FileManager.default.createDirectory(at: supportRoot, withIntermediateDirectories: true)
         let support = supportRoot.appendingPathComponent("Core-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        let providers = support.appendingPathComponent("providers", isDirectory: true)
-        try FileManager.default.createDirectory(at: providers, withIntermediateDirectories: true)
-        let localProvider = providers.appendingPathComponent("zhilian.yaml")
-        try Data(contentsOf: providerFile).write(to: localProvider, options: .atomic)
+        let providersDirectory = support.appendingPathComponent("providers", isDirectory: true)
+        try FileManager.default.createDirectory(at: providersDirectory, withIntermediateDirectories: true)
+        let stagedProviders: [StagedProvider] = try sourceProviders.enumerated().map { index, provider in
+            let filename = "zhilian-\(index + 1).yaml"
+            let localProvider = providersDirectory.appendingPathComponent(filename)
+            try Data(contentsOf: provider.fileURL).write(to: localProvider, options: .atomic)
+            return .init(name: index == 0 ? Self.providerName : "\(Self.providerName)-\(index + 1)",
+                         relativePath: "./providers/\(filename)", nodePrefix: provider.nodePrefix)
+        }
         let rulesDirectory = support.appendingPathComponent("rules", isDirectory: true)
         try FileManager.default.createDirectory(at: rulesDirectory, withIntermediateDirectories: true)
         let executableResource = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("china-ip-cidrs.txt")
@@ -96,7 +123,7 @@ final class MihomoCore: @unchecked Sendable {
             try Data(contentsOf: chinaIPSource).write(to: rulesDirectory.appendingPathComponent("china-ip-cidrs.txt"), options: .atomic)
         }
         let configURL = support.appendingPathComponent("config.yaml")
-        let config = Self.configuration(providerPath: "./providers/zhilian.yaml", socksPort: socksPort,
+        let config = Self.configuration(providers: stagedProviders, socksPort: socksPort,
                                         mixedPort: mixedPort, controllerPort: controllerPort, secret: secret, mode: mode,
                                         includeChinaIPRules: chinaIPSource != nil)
         try Data(config.utf8).write(to: configURL, options: .atomic)
@@ -126,14 +153,15 @@ final class MihomoCore: @unchecked Sendable {
         }
         lock.lock()
         process = task
-        currentProviderPath = providerFile.path
+        currentProviderIdentity = providerIdentity
         currentMode = mode
         logHandle = output
         logURL = coreLog
         lock.unlock()
         try? "\(task.processIdentifier)".write(to: corePIDURL, atomically: true, encoding: .utf8)
         do {
-            try waitForProviderGroupSynchronously(task: task, coreLog: coreLog)
+            try waitForProviderGroupSynchronously(task: task, coreLog: coreLog,
+                                                  requiredPrefixes: stagedProviders.map(\.nodePrefix))
         } catch {
             stopAndWait()
             throw error
@@ -142,14 +170,14 @@ final class MihomoCore: @unchecked Sendable {
     }
 
     func stop() {
-        lock.lock(); let task = process; let output = logHandle; process = nil; currentProviderPath = nil; currentMode = nil; logHandle = nil; logURL = nil; lock.unlock()
+        lock.lock(); let task = process; let output = logHandle; process = nil; currentProviderIdentity = []; currentMode = nil; logHandle = nil; logURL = nil; lock.unlock()
         if let task { Self.terminateProcess(task) }
         removeRecordedPID(task?.processIdentifier)
         output?.closeFile()
     }
 
     func stopAndWait() {
-        lock.lock(); let task = process; let output = logHandle; process = nil; currentProviderPath = nil; currentMode = nil; logHandle = nil; logURL = nil; lock.unlock()
+        lock.lock(); let task = process; let output = logHandle; process = nil; currentProviderIdentity = []; currentMode = nil; logHandle = nil; logURL = nil; lock.unlock()
         if let task, task.isRunning {
             Self.terminateProcess(task)
         }
@@ -239,8 +267,30 @@ final class MihomoCore: @unchecked Sendable {
         return data
     }
 
-    private static func configuration(providerPath: String, socksPort: Int, mixedPort: Int, controllerPort: Int, secret: String, mode: ProxyMode, includeChinaIPRules: Bool) -> String {
+    private static func configuration(providers: [StagedProvider], socksPort: Int, mixedPort: Int,
+                                      controllerPort: Int, secret: String, mode: ProxyMode,
+                                      includeChinaIPRules: Bool) -> String {
         func quoted(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
+        let providerConfiguration = providers.map { provider in
+            var lines = [
+                "  \(provider.name):",
+                "    type: file",
+                "    path: \(quoted(provider.relativePath))",
+                "    exclude-filter: '剩余流量|套餐到期|到期时间'"
+            ]
+            if !provider.nodePrefix.isEmpty {
+                lines.append("    override:")
+                lines.append("      additional-prefix: \(quoted(provider.nodePrefix))")
+            }
+            lines.append(contentsOf: [
+                "    health-check:",
+                "      enable: false",
+                "      url: https://www.gstatic.com/generate_204",
+                "      interval: 600"
+            ])
+            return lines.joined(separator: "\n")
+        }.joined(separator: "\n")
+        let providerUse = providers.map { "      - \($0.name)" }.joined(separator: "\n")
         let chinaIPRule = includeChinaIPRules ? "\n          - RULE-SET,zhilian-cn-ip,DIRECT" : ""
         let ruleProviders = includeChinaIPRules ? """
         rule-providers:
@@ -317,19 +367,12 @@ final class MihomoCore: @unchecked Sendable {
         external-controller: 127.0.0.1:\(controllerPort)
         secret: \(quoted(secret))
         proxy-providers:
-          zhilian-subscription:
-            type: file
-            path: \(quoted(providerPath))
-            exclude-filter: '剩余流量|套餐到期|到期时间'
-            health-check:
-              enable: false
-              url: https://www.gstatic.com/generate_204
-              interval: 600
+        \(providerConfiguration)
         proxy-groups:
           - name: 智连节点
             type: select
             use:
-              - zhilian-subscription
+        \(providerUse)
         \(ruleProviders)
         rules:
         \(routingRules)
@@ -345,14 +388,15 @@ final class MihomoCore: @unchecked Sendable {
     /// Listener sockets become available slightly before file providers are
     /// populated. Do not let AppModel publish a connected state or redirect
     /// macOS traffic until the selector has real choices.
-    private func waitForProviderGroupSynchronously(task: Process, coreLog: URL) throws {
+    private func waitForProviderGroupSynchronously(task: Process, coreLog: URL,
+                                                   requiredPrefixes: [String]) throws {
         var lastError: Error?
         for attempt in 0..<120 {
             guard task.isRunning else {
                 throw TunnelError.connect("多协议核心在加载节点时退出。\(Self.startupDiagnostic(from: coreLog))")
             }
             do {
-                if try providerGroupHasChoicesSynchronously() { return }
+                if try providerGroupHasChoicesSynchronously(requiredPrefixes: requiredPrefixes) { return }
             } catch {
                 lastError = error
             }
@@ -361,10 +405,10 @@ final class MihomoCore: @unchecked Sendable {
         if let lastError {
             throw TunnelError.connect("核心节点组加载超时：\(lastError.localizedDescription)")
         }
-        throw TunnelError.connect("核心节点组为空，请更新订阅后重试")
+        throw TunnelError.connect("至少一个订阅未能加载节点，请更新订阅后重试")
     }
 
-    private func providerGroupHasChoicesSynchronously() throws -> Bool {
+    private func providerGroupHasChoicesSynchronously(requiredPrefixes: [String]) throws -> Bool {
         let socket = try SocketFD.connect(host: "127.0.0.1", port: controllerPort, timeout: 1)
         defer { socket.close() }
         let path = "/proxies/\(Self.escapedPath(Self.groupName))"
@@ -392,7 +436,10 @@ final class MihomoCore: @unchecked Sendable {
               let choices = object["all"] as? [String] else {
             throw TunnelError.protocolError("核心节点组响应无效")
         }
-        return !choices.isEmpty
+        guard !choices.isEmpty else { return false }
+        return requiredPrefixes.filter { !$0.isEmpty }.allSatisfy { prefix in
+            choices.contains(where: { $0.hasPrefix(prefix) })
+        }
     }
 
     private static func connectionRecord(_ item: [String: Any]) -> ConnectionRecord? {
