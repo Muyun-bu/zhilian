@@ -48,7 +48,8 @@ fi
 /usr/libexec/PlistBuddy -c "Delete :LSUIElement" "$contents_dir/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$contents_dir/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$contents_dir/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$contents_dir/Info.plist"
+# 注意：不能同时加 NSAllowsLocalNetworking，否则 NSAllowsArbitraryLoads 会被忽略（ATS -1022）。
+/usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$contents_dir/Info.plist"
 
 /usr/bin/plutil -lint "$contents_dir/Info.plist" >/dev/null
 /usr/bin/codesign --force --deep --sign - "$app_bundle"

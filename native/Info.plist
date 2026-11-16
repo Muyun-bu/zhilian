@@ -13,5 +13,13 @@
   <key>CFBundleVersion</key><string>64</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- 订阅地址由用户填写，可能是任意公网 http 主机（自建节点常见）。
+       注意：macOS 10.12+ / iOS 10+ 起，只要同时存在 NSAllowsLocalNetworking，
+       NSAllowsArbitraryLoads 就会被系统忽略，公网 http 依旧被 ATS 拒绝（-1022）。
+       因此这里必须只保留 NSAllowsArbitraryLoads 一项。 -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
+  </dict>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
