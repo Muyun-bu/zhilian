@@ -59,3 +59,33 @@ packaging/       早期原型的打包脚本
 - 本项目默认接管 macOS HTTP、HTTPS 与 SOCKS 系统代理，不是 TUN/Network Extension 实现；完全不遵循系统代理的应用、UDP/QUIC 流量不在当前版本的接管范围内。
 - 请勿提交订阅链接、令牌、`~/Library/Application Support/ZhilianNative/` 中的运行数据或任何真实配置文件。
 - 内嵌 Mihomo 二进制的许可文本位于 [`native/Resources/Core/LICENSE-MIHOMO.txt`](native/Resources/Core/LICENSE-MIHOMO.txt)。
+
+## 已知兼容性
+
+### 订阅必须允许任意明文加载（ATS）
+
+订阅地址由用户填写，可能是任意公网 `http://` 主机（自建节点、3x-ui 面板等场景很常见）。`Info.plist` 必须包含：
+
+```xml
+<key>NSAppTransportSecurity</key>
+<dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+```
+
+**不要同时添加 `NSAllowsLocalNetworking`**。macOS 10.12+ / iOS 10+ 上，只要该键存在，`NSAllowsArbitraryLoads` 就会被系统忽略，公网 http 订阅仍然返回 `NSURLErrorCode = -1022`，而且报错发生在请求发出之前，服务端日志里看不到任何记录。
+
+### Reality 与服务端 Xray 版本
+
+内嵌 Mihomo（实测 v1.19.29 与 v1.19.34）与 **Xray 26.x** 的 Reality 服务端握手不兼容，现象是内核日志持续输出：
+
+```
+REALITY authentication failed
+```
+
+同一套密钥、同一份配置下，更换 `client-fingerprint`（chrome / firefox / safari / ios / random）与是否启用 `xtls-rprx-vision` 均无效；链路、防火墙、带宽都正常。对照测试结果：
+
+| 服务端 Xray | Mihomo 结果 |
+| --- | --- |
+| 26.11.9 | ❌ REALITY authentication failed |
+| 25.12.8 | ✅ 正常 |
+
+因此 Reality 服务端建议锁定 **Xray v25.12.8**。升级到 26.x 前请先做一次真实链路回归测试；其它协议（Shadowsocks-2022、AnyTLS 等）不受此问题影响。
