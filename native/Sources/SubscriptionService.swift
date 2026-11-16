@@ -95,12 +95,121 @@ struct SubscriptionService {
     private func parseURI(_ rawLine: String, sourceID: String) -> ProxyNode? {
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.hasPrefix("ss://") { return parseSS(line, sourceID: sourceID) }
-        guard let url = URL(string: line), let scheme = url.scheme?.lowercased(), ["http", "socks5"].contains(scheme),
+        guard let url = URL(string: line),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "socks5", "anytls", "vless", "trojan", "hysteria2", "hy2"].contains(scheme),
               let host = url.host, let port = url.port else { return nil }
         let name = url.fragment?.removingPercentEncoding ?? "\(scheme.uppercased()) \(host):\(port)"
-        return ProxyNode(id: stableID([sourceID, scheme, host, "\(port)", name]), name: name, type: scheme,
-                         host: host, port: port, method: nil, password: url.password, username: url.user,
-                         sourceID: sourceID, supported: true)
+        let type = scheme == "hy2" ? "hysteria2" : scheme
+        let isPlainProxy = scheme == "http" || scheme == "socks5"
+        return ProxyNode(id: stableID([sourceID, type, host, "\(port)", name]), name: name, type: type,
+                         host: host, port: port, method: nil,
+                         password: isPlainProxy ? url.password : (url.user ?? url.password),
+                         username: isPlainProxy ? url.user : nil,
+                         sourceID: sourceID, supported: !isInfoNode(name))
+    }
+
+    /// 订阅里的“剩余流量/套餐到期”等伪节点，只用于展示信息，不能当代理用。
+    private func isInfoNode(_ name: String) -> Bool {
+        ["剩余流量", "套餐到期", "到期时间"].contains { name.contains($0) }
+    }
+
+    private func queryItems(_ url: URL) -> [String: String] {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return [:] }
+        return items.reduce(into: [:]) { result, item in
+            if result[item.name] == nil { result[item.name] = item.value ?? "" }
+        }
+    }
+
+    /// 单条分享链接 → Mihomo 的 proxy 字典。
+    /// 之前只有 ss/http/socks5，anytls/vless/trojan 等整条订阅都会被丢弃。
+    private func shareLinkDictionary(_ rawLine: String) -> [String: Any]? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return nil }
+
+        if line.hasPrefix("ss://") {
+            guard let node = parseSS(line, sourceID: ""), let method = node.method,
+                  !isInfoNode(node.name) else { return nil }
+            return ["name": node.name, "type": "ss", "server": node.host, "port": node.port,
+                    "cipher": method, "password": node.password ?? ""]
+        }
+
+        guard let url = URL(string: line), let scheme = url.scheme?.lowercased(),
+              let host = url.host, let port = url.port else { return nil }
+        let name = url.fragment?.removingPercentEncoding ?? "\(scheme.uppercased()) \(host):\(port)"
+        guard !isInfoNode(name) else { return nil }
+        let q = queryItems(url)
+
+        switch scheme {
+        case "http", "https", "socks", "socks5":
+            var dict: [String: Any] = [
+                "name": name,
+                "type": scheme == "https" ? "http" : (scheme == "socks" ? "socks5" : scheme),
+                "server": host,
+                "port": port
+            ]
+            if let user = url.user { dict["username"] = user }
+            if let password = url.password { dict["password"] = password }
+            return dict
+
+        case "anytls":
+            guard let password = url.user ?? url.password, !password.isEmpty else { return nil }
+            var dict: [String: Any] = ["name": name, "type": "anytls", "server": host, "port": port,
+                                       "password": password, "udp": true]
+            if let sni = q["sni"], !sni.isEmpty { dict["sni"] = sni }
+            if let fp = q["fp"], !fp.isEmpty { dict["client-fingerprint"] = fp }
+            if q["insecure"] == "1" { dict["skip-cert-verify"] = true }
+            return dict
+
+        case "vless":
+            guard let uuid = url.user, !uuid.isEmpty else { return nil }
+            var dict: [String: Any] = ["name": name, "type": "vless", "server": host, "port": port,
+                                       "uuid": uuid, "udp": true]
+            let network = q["type"].flatMap { $0.isEmpty ? nil : $0 } ?? "tcp"
+            dict["network"] = network
+            let security = (q["security"] ?? "none").lowercased()
+            if security != "none" { dict["tls"] = true }
+            if let sni = q["sni"] ?? q["host"], !sni.isEmpty { dict["servername"] = sni }
+            if let fp = q["fp"], !fp.isEmpty { dict["client-fingerprint"] = fp }
+            if let flow = q["flow"], !flow.isEmpty { dict["flow"] = flow }
+            if security == "reality" {
+                var opts: [String: Any] = [:]
+                if let pbk = q["pbk"], !pbk.isEmpty { opts["public-key"] = pbk }
+                if let sid = q["sid"] { opts["short-id"] = sid }
+                if !opts.isEmpty { dict["reality-opts"] = opts }
+            }
+            if network == "ws" {
+                var opts: [String: Any] = [:]
+                if let path = q["path"], !path.isEmpty { opts["path"] = path }
+                if let hostHeader = q["host"], !hostHeader.isEmpty { opts["headers"] = ["Host": hostHeader] }
+                if !opts.isEmpty { dict["ws-opts"] = opts }
+            }
+            return dict
+
+        case "trojan":
+            guard let password = url.user ?? url.password, !password.isEmpty else { return nil }
+            var dict: [String: Any] = ["name": name, "type": "trojan", "server": host, "port": port,
+                                       "password": password, "udp": true]
+            if let sni = q["sni"] ?? q["peer"], !sni.isEmpty { dict["sni"] = sni }
+            if let fp = q["fp"], !fp.isEmpty { dict["client-fingerprint"] = fp }
+            if q["allowInsecure"] == "1" || q["insecure"] == "1" { dict["skip-cert-verify"] = true }
+            return dict
+
+        case "hysteria2", "hy2":
+            guard let password = url.user ?? url.password, !password.isEmpty else { return nil }
+            var dict: [String: Any] = ["name": name, "type": "hysteria2", "server": host, "port": port,
+                                       "password": password]
+            if let sni = q["sni"], !sni.isEmpty { dict["sni"] = sni }
+            if q["insecure"] == "1" { dict["skip-cert-verify"] = true }
+            if let obfs = q["obfs"], !obfs.isEmpty {
+                dict["obfs"] = obfs
+                if let obfsPassword = q["obfs-password"], !obfsPassword.isEmpty { dict["obfs-password"] = obfsPassword }
+            }
+            return dict
+
+        default:
+            return nil
+        }
     }
 
     private func parseSS(_ line: String, sourceID: String) -> ProxyNode? {
@@ -226,28 +335,17 @@ struct SubscriptionService {
 
         let raw = String(data: original, encoding: .utf8) ?? ""
         if raw.contains("proxies:") { return original }
-        if let decoded = decodeBase64(raw) {
-            let decodedText = String(data: decoded, encoding: .utf8) ?? ""
+        var text = raw
+        if let decoded = decodeBase64(raw), let decodedText = String(data: decoded, encoding: .utf8) {
             if decodedText.contains("proxies:") { return decoded }
             if (try? JSONSerialization.jsonObject(with: decoded)) != nil {
                 return try providerDocument(from: decoded, nodes: nodes)
             }
+            // Base64 编码的 URI 列表：必须用解码后的内容，否则拿到的是一串乱码。
+            text = decodedText
         }
 
-        let proxies: [[String: Any]] = nodes.filter(\.supported).compactMap { node in
-            var value: [String: Any] = ["name": node.name, "type": node.type, "server": node.host, "port": node.port]
-            switch node.type {
-            case "ss":
-                guard let method = node.method, let password = node.password else { return nil }
-                value["cipher"] = method; value["password"] = password
-            case "http", "socks5":
-                if let username = node.username { value["username"] = username }
-                if let password = node.password { value["password"] = password }
-            default:
-                return nil
-            }
-            return value
-        }
+        let proxies = text.components(separatedBy: .newlines).compactMap { shareLinkDictionary($0) }
         guard !proxies.isEmpty else { throw SubscriptionError.unsupported }
         return try JSONSerialization.data(withJSONObject: ["proxies": proxies], options: [.prettyPrinted, .sortedKeys])
     }
