@@ -26,6 +26,7 @@ enum Page: String, CaseIterable, Identifiable {
     case subscriptions = "订阅"
     case rules = "分流规则"
     case connections = "连接"
+    case appRouting = "应用分流"
     case settings = "设置"
 
     var id: String { rawValue }
@@ -37,6 +38,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .subscriptions: "link"
         case .rules: "arrow.triangle.branch"
         case .connections: "point.3.connected.trianglepath.dotted"
+        case .appRouting: "app.badge.checkmark"
         case .settings: "gearshape"
         }
     }
@@ -116,6 +118,7 @@ struct RootView: View {
         case .subscriptions: SubscriptionsView()
         case .rules: RulesView()
         case .connections: ConnectionsView()
+        case .appRouting: AppRoutingView()
         case .settings: SettingsView()
         }
     }

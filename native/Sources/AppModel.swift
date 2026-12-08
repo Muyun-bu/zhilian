@@ -47,10 +47,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var selectingNodeID: String?
     @Published private(set) var connectionTransition: ConnectionTransition?
     @Published private(set) var uninstalling = false
+    @Published private(set) var tunnelStatus: SSHTunnel.Status = .stopped
+    @Published private(set) var exitIP: String?
+    @Published private(set) var testingExitIP = false
+    @Published private(set) var installedApps: [ScannedApp] = []
     let store = ConfigStore()
     private let server: ProxyServer
     private let subscriptionService = SubscriptionService()
     private let core = MihomoCore()
+    private let tunnel = SSHTunnel()
     private var previousUpload: Int64 = 0
     private var previousDownload: Int64 = 0
     private var timer: Timer?
@@ -73,6 +78,8 @@ final class AppModel: ObservableObject {
         case nil: break
         }
         if running && systemProxy { return .connected }
+        // TUN mode takes over the network without touching the system proxy.
+        if running && config.tunEnabled && core.isRunning { return .connected }
         if running || systemProxy { return .needsRepair }
         return .disconnected
     }
@@ -87,6 +94,7 @@ final class AppModel: ObservableObject {
     init() {
         let loadedConfig = ConfigStore().load()
         config = loadedConfig
+        installedApps = AppScanner.scan()
         // Persisted flags describe whether the previous session requested a
         // complete connection. Runtime state becomes true only after macOS
         // confirms the new endpoint.
@@ -109,6 +117,9 @@ final class AppModel: ObservableObject {
         server.onClose = { [weak self] id, error in Task { @MainActor in
             if let index = self?.connections.firstIndex(where: { $0.id == id }) { self?.connections[index].endedAt = Date(); self?.connections[index].status = error == nil ? "完成" : "失败" }
         }}
+        tunnel.setStatusHandler { [weak self] status in
+            Task { @MainActor in self?.tunnelStatus = status }
+        }
         timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.updateNetworkPanel() }
         }
@@ -250,6 +261,8 @@ final class AppModel: ObservableObject {
         }
         server.stop()
         core.stopAndWait()
+        tunnel.stop()
+        exitIP = nil
         running = false
         systemProxy = false
         config.proxyEnabled = false
@@ -321,6 +334,7 @@ final class AppModel: ObservableObject {
             if !Self.anyServicePointsToLocalPort(systemProxyPort) {
                 server.stop()
                 core.stopAndWait()
+                tunnel.stop()
                 running = false
                 config.proxyEnabled = false
                 config.systemProxyEnabled = false
@@ -338,6 +352,94 @@ final class AppModel: ObservableObject {
     }
 
     func save() { store.save(config) }
+
+    // MARK: - Per-app Tokyo routing
+
+    func setAppRouting(_ enabled: Bool) {
+        guard enabled != config.appRoutingEnabled else { return }
+        if enabled && !config.tunnelEnabled {
+            config.tunnelEnabled = true
+        }
+        config.appRoutingEnabled = enabled
+        if !enabled { config.tunEnabled = false }
+        save()
+        if running {
+            notice = "应用分流设置已保存，请断开后重新连接以生效"
+        }
+    }
+
+    func setTunnelEnabled(_ enabled: Bool) {
+        config.tunnelEnabled = enabled
+        if !enabled {
+            config.appRoutingEnabled = false
+            config.tunEnabled = false
+        }
+        save()
+        if running {
+            notice = "东京出口设置已保存，请断开后重新连接以生效"
+        }
+    }
+
+    func setTunEnabled(_ enabled: Bool) {
+        config.tunEnabled = enabled
+        if enabled {
+            config.appRoutingEnabled = true
+            config.tunnelEnabled = true
+        }
+        save()
+        if running {
+            notice = "TUN 设置已保存，请断开后重新连接。启用时需要管理员授权"
+        }
+    }
+
+    func toggleApp(_ executable: String) {
+        if let index = config.selectedAppExecutables.firstIndex(of: executable) {
+            config.selectedAppExecutables.remove(at: index)
+        } else {
+            config.selectedAppExecutables.append(executable)
+        }
+        save()
+        if running {
+            notice = "应用选择已保存，请断开后重新连接以生效"
+        }
+    }
+
+    /// Requests an external echo service through the local SSH SOCKS port so
+    /// the user can confirm traffic actually exits from the Tokyo server.
+    func testExitIP() async {
+        guard tunnel.isRunning else {
+            notice = "请先建立东京隧道再测试出口 IP"
+            return
+        }
+        testingExitIP = true
+        defer { testingExitIP = false }
+        let port = config.tunnelLocalPort
+        let result = await Task.detached(priority: .userInitiated) { () -> String? in
+            guard let url = URL(string: "https://api.ipify.org") else { return nil }
+            let configuration = URLSessionConfiguration.ephemeral
+            // CFNetwork proxy dictionary keys (SOCKS5 through the SSH tunnel).
+            configuration.connectionProxyDictionary = [
+                "SOCKSEnable": true,
+                "SOCKSProxy": "127.0.0.1",
+                "SOCKSPort": port,
+                "SOCKSVersion": 5
+            ]
+            let session = URLSession(configuration: configuration)
+            do {
+                let (data, response) = try await session.data(from: url)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+                let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text?.isEmpty == true ? nil : text
+            } catch { return nil }
+        }.value
+        if let result {
+            exitIP = result
+            notice = "出口 IP：\(result)（东京服务器应为 43.165.185.89）"
+        } else {
+            exitIP = nil
+            notice = "出口 IP 测试失败，请检查隧道或 ipify 可达性"
+        }
+    }
 
     func addSubscription(name: String, url: String) async {
         let fallbackName = "订阅 \(config.subscriptions.count + 1)"
@@ -976,6 +1078,7 @@ final class AppModel: ObservableObject {
         }
         server.stop()
         core.stopAndWait()
+        tunnel.stop()
         running = false
         systemProxy = false
         config.proxyEnabled = false
@@ -993,6 +1096,7 @@ final class AppModel: ObservableObject {
             timer?.invalidate()
             server.stop()
             core.stopAndWait()
+            tunnel.stop()
             return
         }
         let reconnectOnNextLaunch = config.autoConnectOnLaunch
@@ -1003,6 +1107,7 @@ final class AppModel: ObservableObject {
         }
         server.stop()
         core.stopAndWait()
+        tunnel.stop()
         running = false
         systemProxy = false
         config.proxyEnabled = reconnectOnNextLaunch
@@ -1042,7 +1147,24 @@ final class AppModel: ObservableObject {
         let selectedName = selectedNode.flatMap { node in
             providers.first(where: { $0.id == node.sourceID }).map { $0.nodePrefix + node.name }
         }
-        try core.start(providers: providers, selectedNode: selectedName, mode: mode, forceReload: forceReload)
+        if config.appRoutingEnabled && config.tunnelEnabled {
+            if case .connected = tunnelStatus {} else {
+                try tunnel.start()
+                // tunnel.start() blocks until the local SOCKS port accepts
+                // connections; status is delivered asynchronously.
+                var waited = 0
+                while !tunnel.isRunning && waited < 150 {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    waited += 1
+                }
+                guard tunnel.isRunning else { throw TunnelError.connect("东京隧道未能建立，请检查 SSH 配置") }
+            }
+        }
+        try core.start(providers: providers, selectedNode: selectedName, mode: mode, forceReload: forceReload,
+                       tunnelEnabled: config.appRoutingEnabled && config.tunnelEnabled,
+                       tunnelPort: config.tunnelLocalPort,
+                       tunEnabled: config.appRoutingEnabled && config.tunEnabled,
+                       selectedApps: config.selectedAppExecutables)
     }
 
     private func providerCacheURL(_ subscriptionID: String) -> URL {

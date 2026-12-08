@@ -37,10 +37,15 @@ final class MihomoCore: @unchecked Sendable {
     let mixedPort: Int
     private let secret = UUID().uuidString
     private var process: Process?
+    private var privilegedPID: Int32?
     private var currentProviderIdentity: [String] = []
     private var currentMode: ProxyMode?
     private var logHandle: FileHandle?
     private var logURL: URL?
+    private var lastTunnelEnabled = false
+    private var lastTunnelPort = 20_900
+    private var lastTunEnabled = false
+    private var lastSelectedApps: [String] = []
     private let executableOverride: URL?
     private let chinaIPRuleOverride: URL?
     private let lock = NSLock()
@@ -56,6 +61,12 @@ final class MihomoCore: @unchecked Sendable {
     }
 
     private var corePIDURL: URL { supportRoot.appendingPathComponent("core.pid") }
+
+    private var isRunningLocked: Bool {
+        if process?.isRunning == true { return true }
+        if let pid = privilegedPID, PrivilegedCoreLauncher.isRunning(pid: pid) { return true }
+        return false
+    }
 
     init(protocolClasses: [AnyClass]? = nil, executableOverride: URL? = nil, chinaIPRuleOverride: URL? = nil) {
         // Every core gets its own local port trio.  It avoids a stale child
@@ -76,7 +87,12 @@ final class MihomoCore: @unchecked Sendable {
 
     /// A process is assigned here only after all three local listeners pass the
     /// startup readiness check. Runtime controller health is monitored by AppModel.
-    var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return process?.isRunning == true }
+    var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        if process?.isRunning == true { return true }
+        if let pid = privilegedPID, PrivilegedCoreLauncher.isRunning(pid: pid) { return true }
+        return false
+    }
 
     func start(providerFile: URL, selectedNode: String?, mode: ProxyMode = .rule, forceReload: Bool = false) throws {
         try start(providers: [.init(id: Self.providerName, fileURL: providerFile, nodePrefix: "")],
@@ -84,14 +100,18 @@ final class MihomoCore: @unchecked Sendable {
     }
 
     func start(providers sourceProviders: [MihomoProviderFile], selectedNode: String?,
-               mode: ProxyMode = .rule, forceReload: Bool = false) throws {
+               mode: ProxyMode = .rule, forceReload: Bool = false,
+               tunnelEnabled: Bool = false, tunnelPort: Int = 20_900,
+               tunEnabled: Bool = false, selectedApps: [String] = []) throws {
         guard !sourceProviders.isEmpty else { throw TunnelError.connect("没有可加载的订阅") }
         let providerIdentity = sourceProviders.map {
             "\($0.id)|\($0.fileURL.standardizedFileURL.path)|\($0.nodePrefix)"
         }
         lock.lock()
-        let alreadyRunning = !forceReload && process?.isRunning == true
+        let alreadyRunning = !forceReload && isRunningLocked
             && currentProviderIdentity == providerIdentity && currentMode == mode
+            && lastTunnelEnabled == tunnelEnabled && lastTunnelPort == tunnelPort
+            && lastTunEnabled == tunEnabled && lastSelectedApps == selectedApps
         lock.unlock()
         if alreadyRunning {
             if let selectedNode { Task { try? await self.select(node: selectedNode) } }
@@ -125,42 +145,66 @@ final class MihomoCore: @unchecked Sendable {
         let configURL = support.appendingPathComponent("config.yaml")
         let config = Self.configuration(providers: stagedProviders, socksPort: socksPort,
                                         mixedPort: mixedPort, controllerPort: controllerPort, secret: secret, mode: mode,
-                                        includeChinaIPRules: chinaIPSource != nil)
+                                        includeChinaIPRules: chinaIPSource != nil,
+                                        tunnelEnabled: tunnelEnabled, tunnelPort: tunnelPort,
+                                        tunEnabled: tunEnabled, selectedApps: selectedApps)
         try Data(config.utf8).write(to: configURL, options: .atomic)
         let coreLog = support.appendingPathComponent("core.log")
         try Data().write(to: coreLog, options: .atomic)
-        let output = try FileHandle(forWritingTo: coreLog)
-        let task = Process()
-        task.executableURL = executable
-        task.arguments = ["-d", support.path, "-f", configURL.path]
-        task.standardOutput = output
-        task.standardError = output
-        do { try task.run() }
-        catch { output.closeFile(); throw error }
+
+        var task: Process?
+        var privileged: PrivilegedCoreLauncher.CoreHandle?
+        var output: FileHandle?
+        if tunEnabled {
+            // TUN needs root; launch through a single administrator prompt.
+            privileged = try PrivilegedCoreLauncher.launch(executable: executable, config: configURL,
+                                                           supportDirectory: support, log: coreLog)
+        } else {
+            let handle = try FileHandle(forWritingTo: coreLog)
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = ["-d", support.path, "-f", configURL.path]
+            process.standardOutput = handle
+            process.standardError = handle
+            do { try process.run() }
+            catch { handle.closeFile(); throw error }
+            task = process
+            output = handle
+        }
+
         var ready = false
         for _ in 0..<100 {
             let socksReady = (try? SocketFD.connect(host: "127.0.0.1", port: socksPort, timeout: 1)) != nil
             let mixedReady = (try? SocketFD.connect(host: "127.0.0.1", port: mixedPort, timeout: 1)) != nil
             let controllerReady = (try? SocketFD.connect(host: "127.0.0.1", port: controllerPort, timeout: 1)) != nil
             if socksReady && mixedReady && controllerReady { ready = true; break }
-            if !task.isRunning { break }
+            if let task, !task.isRunning { break }
+            if let privileged, !PrivilegedCoreLauncher.isRunning(pid: privileged.pid) { break }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        guard ready, task.isRunning else {
-            Self.terminateProcess(task)
-            output.closeFile()
+        let alive = task?.isRunning == true || (privileged.map { PrivilegedCoreLauncher.isRunning(pid: $0.pid) } == true)
+        guard ready, alive else {
+            if let task { Self.terminateProcess(task) }
+            if let privileged { PrivilegedCoreLauncher.terminate(pid: privileged.pid) }
+            output?.closeFile()
             throw TunnelError.connect("多协议核心未能启动。\(Self.startupDiagnostic(from: coreLog))")
         }
+        let corePID = task?.processIdentifier ?? privileged?.pid
         lock.lock()
         process = task
+        privilegedPID = privileged?.pid
         currentProviderIdentity = providerIdentity
         currentMode = mode
+        lastTunnelEnabled = tunnelEnabled
+        lastTunnelPort = tunnelPort
+        lastTunEnabled = tunEnabled
+        lastSelectedApps = selectedApps
         logHandle = output
         logURL = coreLog
         lock.unlock()
-        try? "\(task.processIdentifier)".write(to: corePIDURL, atomically: true, encoding: .utf8)
+        if let corePID { try? "\(corePID)".write(to: corePIDURL, atomically: true, encoding: .utf8) }
         do {
-            try waitForProviderGroupSynchronously(task: task, coreLog: coreLog,
+            try waitForProviderGroupSynchronously(coreLog: coreLog,
                                                   requiredPrefixes: stagedProviders.map(\.nodePrefix))
         } catch {
             stopAndWait()
@@ -170,19 +214,20 @@ final class MihomoCore: @unchecked Sendable {
     }
 
     func stop() {
-        lock.lock(); let task = process; let output = logHandle; process = nil; currentProviderIdentity = []; currentMode = nil; logHandle = nil; logURL = nil; lock.unlock()
+        lock.lock()
+        let task = process; let pid = privilegedPID; let output = logHandle
+        process = nil; privilegedPID = nil; currentProviderIdentity = []; currentMode = nil
+        lastTunnelEnabled = false; lastTunEnabled = false; lastSelectedApps = []
+        logHandle = nil; logURL = nil
+        lock.unlock()
         if let task { Self.terminateProcess(task) }
-        removeRecordedPID(task?.processIdentifier)
+        if let pid { PrivilegedCoreLauncher.terminate(pid: pid) }
+        removeRecordedPID(task?.processIdentifier ?? pid)
         output?.closeFile()
     }
 
     func stopAndWait() {
-        lock.lock(); let task = process; let output = logHandle; process = nil; currentProviderIdentity = []; currentMode = nil; logHandle = nil; logURL = nil; lock.unlock()
-        if let task, task.isRunning {
-            Self.terminateProcess(task)
-        }
-        removeRecordedPID(task?.processIdentifier)
-        output?.closeFile()
+        stop()
     }
 
     func select(node: String) async throws {
@@ -269,7 +314,10 @@ final class MihomoCore: @unchecked Sendable {
 
     private static func configuration(providers: [StagedProvider], socksPort: Int, mixedPort: Int,
                                       controllerPort: Int, secret: String, mode: ProxyMode,
-                                      includeChinaIPRules: Bool) -> String {
+                                      includeChinaIPRules: Bool,
+                                      tunnelEnabled: Bool = false, tunnelPort: Int = 20_900,
+                                      tunEnabled: Bool = false,
+                                      selectedApps: [String] = []) -> String {
         func quoted(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
         let providerConfiguration = providers.map { provider in
             var lines = [
@@ -300,9 +348,47 @@ final class MihomoCore: @unchecked Sendable {
             format: text
             path: ./rules/china-ip-cidrs.txt
         """ : ""
+
+        // Tokyo tunnel proxy + group. Only emitted when enabled, so existing
+        // installs behave exactly as before.
+        let tunnelProxies = tunnelEnabled ? """
+        proxies:
+          - name: 东京出口
+            type: socks5
+            server: 127.0.0.1
+            port: \(tunnelPort)
+        """ : ""
+        let tunnelGroup = tunnelEnabled ? """
+          - name: 东京出口组
+            type: select
+            proxies:
+              - 东京出口
+        """ : ""
+        let appRules = (tunnelEnabled && tunEnabled)
+            ? selectedApps.map { "          - PROCESS-NAME,\($0),东京出口组" }.joined(separator: "\n")
+            : ""
+        let appRulesBlock = appRules.isEmpty ? "" : "\n" + appRules
+        let processMode = tunEnabled ? "find-process-mode: always\n" : ""
+        let tunBlock = tunEnabled ? """
+        tun:
+          enable: true
+          stack: mixed
+          auto-route: true
+          auto-detect-interface: true
+          dns-hijack:
+            - any:53
+        dns:
+          enable: true
+          enhanced-mode: fake-ip
+          nameserver:
+            - 223.5.5.5
+            - 119.29.29.29
+        """ : ""
+
         let routingRules: String
         if mode == .global {
-            routingRules = "          - MATCH,智连节点"
+            // Selected apps still win over global MATCH.
+            routingRules = (appRules.isEmpty ? "" : appRules + "\n") + "          - MATCH,智连节点"
         } else {
             routingRules = """
                       - DOMAIN,localhost,DIRECT
@@ -314,7 +400,7 @@ final class MihomoCore: @unchecked Sendable {
                       - IP-CIDR,169.254.0.0/16,DIRECT
                       - IP-CIDR6,::1/128,DIRECT
                       - IP-CIDR6,fc00::/7,DIRECT
-                      - IP-CIDR6,fe80::/10,DIRECT
+                      - IP-CIDR6,fe80::/10,DIRECT\(appRulesBlock)
                       - DOMAIN-SUFFIX,cn,DIRECT
                       - DOMAIN-SUFFIX,baidu.com,DIRECT
                       - DOMAIN-SUFFIX,qq.com,DIRECT
@@ -366,14 +452,14 @@ final class MihomoCore: @unchecked Sendable {
         log-level: warning
         external-controller: 127.0.0.1:\(controllerPort)
         secret: \(quoted(secret))
-        proxy-providers:
+        \(processMode)\(tunBlock)\(tunnelProxies)proxy-providers:
         \(providerConfiguration)
         proxy-groups:
           - name: 智连节点
             type: select
             use:
         \(providerUse)
-        \(ruleProviders)
+        \(tunnelGroup)\(ruleProviders)
         rules:
         \(routingRules)
         """
@@ -388,11 +474,11 @@ final class MihomoCore: @unchecked Sendable {
     /// Listener sockets become available slightly before file providers are
     /// populated. Do not let AppModel publish a connected state or redirect
     /// macOS traffic until the selector has real choices.
-    private func waitForProviderGroupSynchronously(task: Process, coreLog: URL,
+    private func waitForProviderGroupSynchronously(coreLog: URL,
                                                    requiredPrefixes: [String]) throws {
         var lastError: Error?
         for attempt in 0..<120 {
-            guard task.isRunning else {
+            guard isRunning else {
                 throw TunnelError.connect("多协议核心在加载节点时退出。\(Self.startupDiagnostic(from: coreLog))")
             }
             do {

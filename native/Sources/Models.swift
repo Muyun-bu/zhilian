@@ -192,6 +192,15 @@ struct PersistedConfig: Codable {
     var systemProxyBackups: [SystemProxyBackup] = []
     var autoConnectOnLaunch = false
 
+    // Per-app routing through the Tokyo SSH tunnel. Defaults keep existing
+    // installs unchanged; decodeIfPresent below preserves older config files.
+    var tunnelEnabled = false
+    var tunnelSSHHost = "tokyo-main"
+    var tunnelLocalPort = 20_900
+    var tunEnabled = false
+    var appRoutingEnabled = false
+    var selectedAppExecutables: [String] = []
+
     // Config files written by older versions have no system-proxy keys. Using
     // decodeIfPresent preserves those subscriptions and nodes during upgrades.
     init() {}
@@ -212,6 +221,12 @@ struct PersistedConfig: Codable {
         systemProxyBackups = try values.decodeIfPresent([SystemProxyBackup].self, forKey: .systemProxyBackups) ?? []
         autoConnectOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .autoConnectOnLaunch)
             ?? (proxyEnabled && systemProxyEnabled)
+        tunnelEnabled = try values.decodeIfPresent(Bool.self, forKey: .tunnelEnabled) ?? false
+        tunnelSSHHost = try values.decodeIfPresent(String.self, forKey: .tunnelSSHHost) ?? "tokyo-main"
+        tunnelLocalPort = try values.decodeIfPresent(Int.self, forKey: .tunnelLocalPort) ?? 20_900
+        tunEnabled = try values.decodeIfPresent(Bool.self, forKey: .tunEnabled) ?? false
+        appRoutingEnabled = try values.decodeIfPresent(Bool.self, forKey: .appRoutingEnabled) ?? false
+        selectedAppExecutables = try values.decodeIfPresent([String].self, forKey: .selectedAppExecutables) ?? []
     }
 }
 
